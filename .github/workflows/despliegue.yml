@@ -1,0 +1,95 @@
+# AIS86 S14 - Pipeline de CI/CD del laboratorio.
+#   En cada pull request:   CI  -> revisar (plantilla, imagen, prueba de humo). No toca AWS.
+#   En cada push a main:    CI  -> y si pasa, CD -> subir la imagen a ECR y aplicar la plantilla.
+# Variables del repositorio (Settings > Secrets and variables > Actions > Variables):
+#   AWS_REGION, AWS_ROLE_ARN, CFN_ROLE_ARN  (salen del stack github-oidc)
+# No hay claves de AWS guardadas en GitHub: el job pide credenciales temporales con OIDC.
+name: CI/CD
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # CI: lo mismo que revisaria una persona, pero en cada cambio y en 1 a 2 minutos
+  # ---------------------------------------------------------------------------
+  revisar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Validar las plantillas de CloudFormation
+        run: |
+          pip install --quiet cfn-lint
+          cfn-lint infra/*.yaml
+
+      - name: Construir la imagen
+        run: docker build -t lab-fallas:prueba app
+
+      - name: Prueba de humo (el contenedor arranca y /health responde 200)
+        run: |
+          docker run -d --name prueba -p 8000:8000 lab-fallas:prueba
+          curl --fail --silent --show-error --retry 10 --retry-delay 2 --retry-all-errors http://localhost:8000/health
+          docker rm -f prueba
+
+  # ---------------------------------------------------------------------------
+  # CD: solo despues de un merge (push a main) y solo si CI paso
+  # ---------------------------------------------------------------------------
+  desplegar:
+    needs: revisar
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write          # permite pedir el token OIDC a GitHub
+    concurrency:
+      group: despliegue-main   # dos merges seguidos no despliegan a la vez
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Credenciales temporales de AWS (OIDC, sin claves)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Entrar a ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Construir y subir la imagen (etiqueta = commit)
+        run: |
+          IMG="${{ steps.ecr.outputs.registry }}/lab-fallas:${GITHUB_SHA::7}"
+          docker build -t "$IMG" app
+          docker push "$IMG"
+          echo "IMG=$IMG" >> "$GITHUB_ENV"
+
+      - name: Aplicar la plantilla (CloudFormation con su propio rol)
+        run: |
+          aws cloudformation deploy \
+            --template-file infra/servicio.yaml \
+            --stack-name lab-iac \
+            --role-arn "${{ vars.CFN_ROLE_ARN }}" \
+            --parameter-overrides "ImageUri=$IMG" "AppVersion=${GITHUB_SHA::7}" \
+            --capabilities CAPABILITY_IAM \
+            --tags curso=AIS86 "equipo=${{ github.repository_owner }}" \
+            --no-fail-on-empty-changeset
+
+      - name: Comprobar que la version nueva responde
+        run: |
+          URL=$(aws cloudformation describe-stacks --stack-name lab-iac \
+            --query "Stacks[0].Outputs[?OutputKey=='UrlAlb'].OutputValue" --output text)
+          for i in $(seq 1 24); do
+            V=$(curl --silent --max-time 5 "$URL/" | python3 -c "import sys,json;print(json.load(sys.stdin)['version'])" 2>/dev/null || true)
+            [ "$V" = "${GITHUB_SHA::7}" ] && break
+            echo "Todavia responde la version '$V'; espero 5 s..."; sleep 5
+          done
+          [ "$V" = "${GITHUB_SHA::7}" ] || { echo "La version nueva no responde"; exit 1; }
+          echo "### Desplegado ${GITHUB_SHA::7}: $URL" >> "$GITHUB_STEP_SUMMARY"

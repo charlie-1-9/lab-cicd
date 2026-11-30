@@ -1,0 +1,292 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  AIS86 S14 - Laboratorio "Destruir y recrear". El servicio lab-fallas (imagen en
+  ECR) en ECS Fargate detras de un ALB, en una VPC propia con 2 subredes publicas.
+  Sin NAT Gateway: las tareas reciben IP publica para descargar la imagen de ECR.
+
+# Marca de la herramienta que ayudo a generar la plantilla. No crea ni cambia nada.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+
+# ---------------------------------------------------------------------------
+# [B1] PARAMETROS: lo que cambia entre un despliegue y otro sin tocar el resto
+# ---------------------------------------------------------------------------
+Parameters:
+  ImageUri:
+    Type: String
+    Description: URI completa de la imagen en ECR, por ejemplo 123456789012.dkr.ecr.us-east-2.amazonaws.com/lab-fallas:1.0
+    AllowedPattern: ^[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/.+:.+$
+    ConstraintDescription: Debe ser una URI de ECR con etiqueta (cuenta.dkr.ecr.region.amazonaws.com/repo:etiqueta).
+  DesiredCount:
+    Type: Number
+    Default: 2
+    MinValue: 0
+    MaxValue: 4
+    Description: Numero de tareas (copias del contenedor). 0 apaga el servicio sin borrar el resto.
+  TaskCpu:
+    Type: String
+    Default: "256"
+    AllowedValues: ["256", "512"]
+    Description: CPU de cada tarea en unidades de ECS (256 = 0.25 vCPU).
+  TaskMemory:
+    Type: String
+    Default: "512"
+    AllowedValues: ["512", "1024"]
+    Description: Memoria de cada tarea en MiB.
+  AppVersion:
+    Type: String
+    Default: "1.0"
+    Description: Valor de la variable VERSION que el servicio muestra en GET /.
+
+Resources:
+  # -------------------------------------------------------------------------
+  # [B2] RED: VPC propia, 2 zonas de disponibilidad, solo subredes publicas
+  # -------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  SubnetA:
+    Type: AWS::EC2::Subnet
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Subred publica; el ALB exige al menos dos zonas de disponibilidad.
+        must: No agregar NAT Gateway (cobra por hora aunque no se use).
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-publica-a
+
+  SubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.2.0/24
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: !Sub ${AWS::StackName}-publica-b
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetARouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  SubnetBRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref SubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  # -------------------------------------------------------------------------
+  # [B3] SEGURIDAD DE RED: quien puede hablar con quien
+  # -------------------------------------------------------------------------
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: El ALB es la puerta publica del laboratorio; recibe HTTP desde internet.
+    Properties:
+      GroupDescription: Entrada HTTP publica al ALB
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP desde internet
+
+  TaskSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Las tareas solo aceptan trafico que viene del ALB
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: Puerto 8000 solo desde el ALB
+
+  # -------------------------------------------------------------------------
+  # [B4] BALANCEADOR: ALB publico, grupo de destino y oyente
+  # -------------------------------------------------------------------------
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets:
+        - !Ref SubnetA
+        - !Ref SubnetB
+      SecurityGroups:
+        - !Ref AlbSecurityGroup
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      TargetType: ip
+      Protocol: HTTP
+      Port: 8000
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 10
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher:
+        HttpCode: "200"
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "5"
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # -------------------------------------------------------------------------
+  # [B5] LOGS Y PERMISOS: adonde van los logs y con que rol arranca la tarea
+  # -------------------------------------------------------------------------
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    # Al destruir el stack, los logs se borran con el (Retain los conservaria).
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Properties:
+      RetentionInDays: 1
+
+  TaskExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+
+  # -------------------------------------------------------------------------
+  # [B6] COMPUTO: cluster, definicion de tarea y servicio de ECS en Fargate
+  # -------------------------------------------------------------------------
+  Cluster:
+    Type: AWS::ECS::Cluster
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${AWS::StackName}-app
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      RuntimePlatform:
+        OperatingSystemFamily: LINUX
+        CpuArchitecture: X86_64
+      ExecutionRoleArn: !GetAtt TaskExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: app
+          Image: !Ref ImageUri
+          Essential: true
+          PortMappings:
+            - ContainerPort: 8000
+              Protocol: tcp
+          Environment:
+            - Name: VERSION
+              Value: !Ref AppVersion
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: app
+
+  Service:
+    Type: AWS::ECS::Service
+    DependsOn: Listener
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Tareas en subred publica con IP publica para descargar la imagen de ECR sin NAT.
+        must: Mantener AssignPublicIp ENABLED mientras no exista NAT ni endpoints de VPC.
+    Properties:
+      Cluster: !Ref Cluster
+      LaunchType: FARGATE
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: !Ref DesiredCount
+      HealthCheckGracePeriodSeconds: 30
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: ENABLED
+          Subnets:
+            - !Ref SubnetA
+            - !Ref SubnetB
+          SecurityGroups:
+            - !Ref TaskSecurityGroup
+      LoadBalancers:
+        - ContainerName: app
+          ContainerPort: 8000
+          TargetGroupArn: !Ref TargetGroup
+
+# ---------------------------------------------------------------------------
+# [B7] SALIDAS: lo que necesitan despues del despliegue
+# ---------------------------------------------------------------------------
+Outputs:
+  UrlAlb:
+    Description: URL publica del servicio (abrir en el navegador o con curl)
+    Value: !Sub http://${LoadBalancer.DNSName}
+  ClusterName:
+    Description: Nombre del cluster de ECS
+    Value: !Ref Cluster
+  ServiceName:
+    Description: Nombre del servicio de ECS
+    Value: !GetAtt Service.Name
+  LogGroupName:
+    Description: Grupo de logs de CloudWatch del servicio
+    Value: !Ref LogGroup
